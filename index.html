@@ -393,6 +393,7 @@
         <div class="role" id="current-user-role">—</div>
       </div>
       <div class="stamp" id="current-user-stamp">?</div>
+      <button class="logout-btn" id="refresh-data-btn" onclick="refreshAllData()" title="সর্বশেষ ডেটা লোড করুন — ডেটা নিজে থেকে রিফ্রেশ হয় না, রিডস বাঁচাতে বাটনে চাপ দিলেই কেবল লোড হবে">🔄 রিফ্রেশ ডেটা</button>
       <button class="logout-btn" onclick="doLogout()">লগ আউট</button>
     </div>
   </div>
@@ -647,10 +648,14 @@
       <div class="field"><label>Note (optional)</label><input type="text" id="donation-note" placeholder="e.g. Eid gift"></div>
     </div>
     <div class="btn-row"><button class="btn btn-gold" onclick="saveDonation()">Save Fund</button></div>
-    <div class="table-scroll" style="margin-top:16px;">
+    <div class="btn-row" style="margin-top:16px;">
+      <button class="btn btn-outline" onclick="loadDonations()">📂 ফান্ডের তালিকা লোড করুন</button>
+      <button class="btn btn-outline" onclick="loadDonations()">🔄 রিফ্রেশ</button>
+    </div>
+    <div class="table-scroll" style="margin-top:10px;">
       <table class="ledger">
         <thead><tr><th>Date</th><th>Purpose</th><th>Amount</th><th>Note</th><th>Added By</th></tr></thead>
-        <tbody id="donation-list"></tbody>
+        <tbody id="donation-list"><tr><td colspan="5" style="text-align:center;color:var(--ink-soft);">উপরের বাটনে চাপুন তালিকা দেখতে</td></tr></tbody>
       </table>
     </div>
   </div>
@@ -825,7 +830,11 @@
   <!-- activity -->
   <div class="panel treasurer-only" data-tab="activity">
     <h2>সাম্প্রতিক কার্যক্রম</h2>
-    <div id="activity-list"></div>
+    <div class="btn-row" style="margin-bottom:12px;">
+      <button class="btn btn-outline" onclick="loadActivity()">📂 লোড করুন</button>
+      <button class="btn btn-outline" onclick="loadActivity()">🔄 রিফ্রেশ</button>
+    </div>
+    <div id="activity-list"><div style="color:var(--ink-soft);font-size:.85rem;">উপরের বাটনে চাপুন সাম্প্রতিক কার্যক্রম দেখতে</div></div>
   </div>
 
   <!-- ============ TEACHER: shortfall dashboard ============ -->
@@ -871,8 +880,8 @@ import {
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 import {
   initializeFirestore, persistentLocalCache, persistentMultipleTabManager,
-  doc, setDoc, deleteDoc, updateDoc, collection, onSnapshot, addDoc,
-  query, orderBy, limit, serverTimestamp, where, getDocs, getDoc, deleteField
+  doc, setDoc, deleteDoc, updateDoc, collection, addDoc,
+  query, orderBy, limit, serverTimestamp, where, getDocs, getDoc, deleteField, increment
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 
 // ============ Firebase Config — replace with your own project's config ============
@@ -887,11 +896,8 @@ const firebaseConfig = {
 
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
-// Persistent local (IndexedDB) cache: on repeat visits/refreshes on the same device,
-// the initial data for every onSnapshot listener is served from this cache instead of
-// the server, and only documents changed since the last sync are actually read from
-// Firestore. This does not change any query, listener, or feature — it only avoids
-// re-downloading (and re-billing as "reads") data the app already has locally.
+// Persistent local (IndexedDB) cache: on repeat visits/refreshes on the same device, Firestore
+// can serve reads from this local cache when possible instead of always hitting the server.
 const db = initializeFirestore(app, {
   localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() })
 });
@@ -902,6 +908,13 @@ const MEAL_TYPES = ["breakfast", "lunch", "dinner"];
 
 // ============ state ============
 let students = [];          // [{id(=roll as string), roll, name, mobile, email, gender, batch, hostel, room}]
+// Reads-cost fix: a subscriber only ever gets THEIR OWN entry in `students` (not the whole
+// roster), so the equal-share divisor can no longer be derived from students.length for them.
+// eligibleStudentCount holds the true total headcount instead — for full-roster roles it's just
+// students.length after a normal load; for a subscriber it comes from the tiny settings/stats
+// doc (see loadStudents / getEqualShareForStudent) so their balance math stays correct without
+// reading the whole "students" collection.
+let eligibleStudentCount = 0;
 let collectionsData = {};   // legacy starting balances: { roll: amount }
 let paymentsData = {};      // { roll: [{id, amount, addedBy, addedAt}] }
 let donationsData = [];
@@ -1200,7 +1213,7 @@ async function applyLoggedInUser(user) {
     role === 'subscriber' ? 'Student Dashboard' : (role === 'treasurer' ? 'Developer Panel' : (role === 'teacher' ? 'Teacher Dashboard' : 'Hostel Admin Dashboard'));
 
   applyRoleVisibility();
-  startListeners();
+  await loadAllData();
 }
 
 // ============ NAV BAR ============
@@ -1281,7 +1294,7 @@ onAuthStateChanged(auth, (user) => {
   if (user) {
     applyLoggedInUser(user);
   } else {
-    stopListeners();
+    dataLoaded = false;
     document.getElementById('app').classList.add('hidden');
     document.getElementById('pending-screen').classList.add('hidden');
     document.getElementById('auth-screen').classList.remove('hidden');
@@ -1289,123 +1302,220 @@ onAuthStateChanged(auth, (user) => {
   }
 });
 
-// ============ FIRESTORE LISTENERS ============
-let listenersStarted = false;
-let activeUnsubscribes = [];
-function startListeners() {
-  if (listenersStarted) return;
-  listenersStarted = true;
+// ============ FIRESTORE DATA LOADING (ONE-TIME READS, NOT REALTIME) ============
+// Reads-cost fix: this app previously kept a live onSnapshot listener open per user, per
+// collection, for the entire session. On the Firestore Spark (free) plan, every one of those
+// listeners re-delivers — and re-bills as a "read" — the WHOLE result set to EVERY open session
+// every time ANY document in that collection changes anywhere. With ~300-400 concurrent
+// subscriber sessions, a single new meal order or payment could fan out into hundreds of billed
+// reads instantly, which is what was blowing through the free quota.
+//
+// Nothing here needs true real-time sync (it's a hostel/canteen ledger, not a chat app), so
+// every collection is now fetched ONCE with getDocs() right after login, cached in the existing
+// local JS variables (students, paymentsData, mealOrdersData, etc.), and all UI (search, tab
+// switching, filtering, PDF generation) reads from those local variables only — no listener,
+// and no new Firestore call is made just because the user typed in a search box or switched tabs.
+// A manual "রিফ্রেশ" button (window.refreshAllData) lets the user re-sync on demand instead of
+// paying for continuous realtime updates nobody is watching every second.
+let dataLoaded = false;
+let dataLoading = false;
 
-  activeUnsubscribes.push(onSnapshot(doc(db, "settings", "orderConfig"), (snap) => {
-    if (snap.exists()) {
-      const d = snap.data();
-      // Backward-compatible: if this settings doc still has the old per-mealtype cutoff-hour
-      // fields (from before the day-wise menu + single order-window update) and no new
-      // orderOpenTime/orderCloseTime yet, derive a sensible one-time default from the old
-      // dinnerCutoff so existing settings aren't just silently discarded.
-      const legacyOpen = d.orderOpenTime == null && d.dinnerCutoff != null
-        ? `${String(d.dinnerCutoff).padStart(2, '0')}:00` : null;
-      // Backward-compatible: if this doc still has the old single shared orderCloseTime (from
-      // before per-mealtype close times) and no new closeTimes map yet, apply that one time to
-      // all three meal types as a one-time migration default.
-      const legacyCloseTimes = d.closeTimes == null && d.orderCloseTime != null
-        ? { breakfast: d.orderCloseTime, lunch: d.orderCloseTime, dinner: d.orderCloseTime } : null;
-      orderConfig = {
-        orderOpenTime: d.orderOpenTime ?? legacyOpen ?? orderConfig.orderOpenTime,
-        closeTimes: d.closeTimes ?? legacyCloseTimes ?? orderConfig.closeTimes,
-        dueLimit: d.dueLimit ?? orderConfig.dueLimit,
-        monthlyMinSpend: d.monthlyMinSpend ?? orderConfig.monthlyMinSpend
-      };
-    }
-    fillOrderConfigForm();
-    renderAll();
-  }));
-
-  activeUnsubscribes.push(onSnapshot(query(collection(db, "students"), orderBy("roll")), (snap) => {
-    students = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-    renderAll();
-  }));
-
-  if (currentUserRole === 'treasurer') {
-    activeUnsubscribes.push(onSnapshot(collection(db, "users"), (snap) => {
-      usersData = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-      renderUsersList();
-      renderNewUserRollOptions();
-    }));
+async function loadOrderConfig() {
+  const snap = await getDoc(doc(db, "settings", "orderConfig"));
+  if (snap.exists()) {
+    const d = snap.data();
+    // Backward-compatible: if this settings doc still has the old per-mealtype cutoff-hour
+    // fields (from before the day-wise menu + single order-window update) and no new
+    // orderOpenTime/orderCloseTime yet, derive a sensible one-time default from the old
+    // dinnerCutoff so existing settings aren't just silently discarded.
+    const legacyOpen = d.orderOpenTime == null && d.dinnerCutoff != null
+      ? `${String(d.dinnerCutoff).padStart(2, '0')}:00` : null;
+    // Backward-compatible: if this doc still has the old single shared orderCloseTime (from
+    // before per-mealtype close times) and no new closeTimes map yet, apply that one time to
+    // all three meal types as a one-time migration default.
+    const legacyCloseTimes = d.closeTimes == null && d.orderCloseTime != null
+      ? { breakfast: d.orderCloseTime, lunch: d.orderCloseTime, dinner: d.orderCloseTime } : null;
+    orderConfig = {
+      orderOpenTime: d.orderOpenTime ?? legacyOpen ?? orderConfig.orderOpenTime,
+      closeTimes: d.closeTimes ?? legacyCloseTimes ?? orderConfig.closeTimes,
+      dueLimit: d.dueLimit ?? orderConfig.dueLimit,
+      monthlyMinSpend: d.monthlyMinSpend ?? orderConfig.monthlyMinSpend
+    };
   }
+  fillOrderConfigForm();
+}
 
-  activeUnsubscribes.push(onSnapshot(collection(db, "collections"), (snap) => {
-    collectionsData = {};
+// Reads-cost fix: a subscriber's own screens only ever need THEIR OWN student record (name,
+// batch, room, hostel — shown in renderSubscriberPanel) — never the whole roster — so it's
+// fetched with a single getDoc() instead of reading the whole "students" collection. The one
+// real dependency subscribers have on the *rest* of the roster is the equal-share divisor
+// (getEqualShareForStudent needs the total headcount), so that's covered separately via the
+// tiny settings/stats doc instead of the full collection. Treasurer/teacher/hostel-admins still
+// need every student (tables, dashboards, PDFs), so only they fetch the full collection.
+async function loadStudents() {
+  const needsFullStudents = ['treasurer', 'teacher', 'girls_admin', 'boys_admin'].includes(currentUserRole);
+  if (needsFullStudents) {
+    const snap = await getDocs(query(collection(db, "students"), orderBy("roll")));
+    students = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    eligibleStudentCount = students.length;
+    // Reads-cost fix: self-heal settings/stats.studentCount whenever a full-roster role loads
+    // anyway (no extra read — this write is fire-and-forget), so it never permanently drifts
+    // even if an increment/decrement above is ever missed, and so it's correctly seeded the
+    // very first time this fix runs on an existing installation.
+    setDoc(doc(db, "settings", "stats"), { studentCount: eligibleStudentCount }, { merge: true }).catch(() => {});
+  } else if (currentUserRole === 'subscriber' && currentSubscriberRoll) {
+    const [ownSnap, statsSnap] = await Promise.all([
+      getDoc(doc(db, "students", String(currentSubscriberRoll))),
+      getDoc(doc(db, "settings", "stats"))
+    ]);
+    students = ownSnap.exists() ? [{ id: ownSnap.id, ...ownSnap.data() }] : [];
+    eligibleStudentCount = statsSnap.exists() ? (statsSnap.data().studentCount || 0) : students.length;
+  } else {
+    students = [];
+    eligibleStudentCount = 0;
+  }
+}
+
+async function loadUsers() {
+  if (currentUserRole !== 'treasurer') return;
+  const snap = await getDocs(collection(db, "users"));
+  usersData = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+}
+
+// Reads-cost fix: a subscriber only ever needs their OWN legacy starting-balance doc (personal
+// balance calculation), never everyone else's, so it's fetched with a single getDoc() instead of
+// reading the whole "collections" collection. Treasurer/teacher/hostel-admins still need every
+// student's legacy balance (dashboards, per-student tables, PDFs), so only they fetch the full
+// collection with getDocs().
+async function loadCollectionsData() {
+  collectionsData = {};
+  const needsFullCollections = ['treasurer', 'teacher', 'girls_admin', 'boys_admin'].includes(currentUserRole);
+  if (needsFullCollections) {
+    const snap = await getDocs(collection(db, "collections"));
     snap.forEach(d => { collectionsData[d.id] = (d.data().amount) || 0; });
-    renderAll();
-  }));
+  } else if (currentUserRole === 'subscriber' && currentSubscriberRoll) {
+    const snap = await getDoc(doc(db, "collections", String(currentSubscriberRoll)));
+    if (snap.exists()) collectionsData[currentSubscriberRoll] = snap.data().amount || 0;
+  }
+}
 
-  activeUnsubscribes.push(onSnapshot(query(collection(db, "payments"), orderBy("addedAt", "desc")), (snap) => {
-    paymentsData = {};
+// Reads-cost fix: a subscriber only ever needs their OWN payment records (personal balance).
+// Treasurer/hostel-admins/teacher still need the full ledger (dashboards, per-student tables,
+// PDFs), so only they fetch the unrestricted collection; a subscriber's query is scoped
+// server-side to where roll == their own roll, so Firestore only ever bills them for their own
+// documents, not the whole collection.
+async function loadPayments() {
+  paymentsData = {};
+  const needsFullPayments = ['treasurer', 'teacher', 'girls_admin', 'boys_admin'].includes(currentUserRole);
+  if (needsFullPayments) {
+    const snap = await getDocs(query(collection(db, "payments"), orderBy("addedAt", "desc")));
     snap.forEach(d => {
       const p = d.data();
       const roll = p.roll;
       if (!paymentsData[roll]) paymentsData[roll] = [];
       paymentsData[roll].push({ id: d.id, ...p });
     });
-    renderAll();
-  }));
-
-  activeUnsubscribes.push(onSnapshot(query(collection(db, "donations"), orderBy("addedAt", "desc")), (snap) => {
-    donationsData = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-    renderDonations();
-    renderSummary();
-  }));
-
-  activeUnsubscribes.push(onSnapshot(query(collection(db, "expenses"), orderBy("addedAt", "desc")), (snap) => {
-    expensesData = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-    renderAll();
-  }));
-
-  activeUnsubscribes.push(onSnapshot(query(collection(db, "activity"), orderBy("createdAt", "desc"), limit(30)), (snap) => {
-    activityData = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-    renderActivity();
-  }));
-
-  activeUnsubscribes.push(onSnapshot(collection(db, "mealItems"), (snap) => {
-    mealItemsData = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-    renderAll();
-  }));
-
-  // Reads-cost fix: an ordinary subscriber only ever needs their OWN orders (order-history tab,
-  // "already ordered today?" checks, personal balance) — never everyone else's. Previously every
-  // one of the ~350 users held a live listener on the ENTIRE (ever-growing) mealOrders
-  // collection, so every new order placed was re-delivered — and billed as a read — to every
-  // other open session too. That fan-out (concurrent sessions × new writes), not just the raw
-  // collection size, is what was blowing past a lakh of reads.
-  // Treasurer/teacher/hostel-admins still need the full collection (dashboards, PDFs, reports),
-  // so only they keep the unrestricted listener; a subscriber gets a listener scoped to
-  // where roll == their own roll.
-  const needsFullMealOrders = ['treasurer', 'teacher', 'girls_admin', 'boys_admin'].includes(currentUserRole);
-  if (needsFullMealOrders) {
-    activeUnsubscribes.push(onSnapshot(query(collection(db, "mealOrders"), orderBy("orderedAt", "desc")), (snap) => {
-      mealOrdersData = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-      renderAll();
-    }));
   } else if (currentUserRole === 'subscriber' && currentSubscriberRoll) {
-    activeUnsubscribes.push(onSnapshot(query(collection(db, "mealOrders"), where("roll", "==", currentSubscriberRoll)), (snap) => {
-      mealOrdersData = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-      renderAll();
-    }));
+    const snap = await getDocs(query(collection(db, "payments"), where("roll", "==", currentSubscriberRoll)));
+    const arr = [];
+    snap.forEach(d => arr.push({ id: d.id, ...d.data() }));
+    paymentsData[currentSubscriberRoll] = arr;
   }
 }
-function stopListeners() {
-  activeUnsubscribes.forEach(fn => { try { fn(); } catch (_) {} });
-  activeUnsubscribes = [];
-  listenersStarted = false;
+
+// Reads-cost fix: donations and the activity log are only ever displayed on the treasurer's own
+// tabs, and load on demand (button press) rather than being fetched for every login, per
+// Anando's request to cut down unnecessary reads on the Spark plan.
+window.loadDonations = async () => {
+  const tbody = document.getElementById('donation-list');
+  if (tbody) tbody.innerHTML = `<tr><td colspan="5" style="text-align:center;color:var(--ink-soft);">লোড হচ্ছে...</td></tr>`;
+  const snap = await getDocs(query(collection(db, "donations"), orderBy("addedAt", "desc"), limit(50)));
+  donationsData = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  renderDonations();
+  renderSummary();
+};
+window.loadActivity = async () => {
+  const box = document.getElementById('activity-list');
+  if (box) box.innerHTML = `<div style="color:var(--ink-soft);font-size:.85rem;">লোড হচ্ছে...</div>`;
+  const snap = await getDocs(query(collection(db, "activity"), orderBy("createdAt", "desc"), limit(30)));
+  activityData = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  renderActivity();
+};
+
+async function loadExpenses() {
+  const snap = await getDocs(query(collection(db, "expenses"), orderBy("addedAt", "desc")));
+  expensesData = snap.docs.map(d => ({ id: d.id, ...d.data() }));
 }
+
+async function loadMealItems() {
+  const snap = await getDocs(collection(db, "mealItems"));
+  mealItemsData = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+}
+
+// Reads-cost fix: an ordinary subscriber only ever needs their OWN orders (order-history tab,
+// "already ordered today?" checks, personal balance) — never everyone else's, so their query is
+// scoped server-side to where roll == their own roll. Treasurer/teacher/hostel-admins still need
+// the full collection (dashboards, PDFs, reports), so only they fetch it unrestricted.
+async function loadMealOrders() {
+  const needsFullMealOrders = ['treasurer', 'teacher', 'girls_admin', 'boys_admin'].includes(currentUserRole);
+  if (needsFullMealOrders) {
+    const snap = await getDocs(query(collection(db, "mealOrders"), orderBy("orderedAt", "desc")));
+    mealOrdersData = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  } else if (currentUserRole === 'subscriber' && currentSubscriberRoll) {
+    const snap = await getDocs(query(collection(db, "mealOrders"), where("roll", "==", currentSubscriberRoll)));
+    mealOrdersData = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  } else {
+    mealOrdersData = [];
+  }
+}
+
+// One-time fetch of every collection the current role needs, run once right after login.
+// All of these run in parallel (Promise.all) so the total wait time is one round-trip, not N.
+async function loadAllData() {
+  if (dataLoading) return;
+  dataLoading = true;
+  setRefreshButtonState(true);
+  try {
+    await Promise.all([
+      loadOrderConfig(),
+      loadStudents(),
+      loadUsers(),
+      loadCollectionsData(),
+      loadPayments(),
+      loadExpenses(),
+      loadMealItems(),
+      loadMealOrders()
+    ]);
+    dataLoaded = true;
+    renderUsersList();
+    renderNewUserRollOptions();
+    renderAll();
+  } catch (e) {
+    alert("ডেটা লোড করতে সমস্যা হয়েছে: " + (e && e.message ? e.message : e));
+  } finally {
+    dataLoading = false;
+    setRefreshButtonState(false);
+  }
+}
+
+function setRefreshButtonState(loading) {
+  const btn = document.getElementById('refresh-data-btn');
+  if (!btn) return;
+  btn.disabled = loading;
+  btn.textContent = loading ? '🔄 লোড হচ্ছে...' : '🔄 রিফ্রেশ ডেটা';
+}
+
+// Manual re-sync — the only way (besides re-login) that the cached local data is re-fetched
+// from Firestore, so reads only happen when the user explicitly asks for the latest state.
+window.refreshAllData = async () => {
+  await loadAllData();
+};
 
 function renderAll() {
   renderStudents();
   renderSummary();
   renderGenderSummary();
   renderTodayMealSummary();
-  renderDonations();
   renderExpenses();
   renderSubscriberPanel();
   renderHostelAdminPanel();
@@ -1431,9 +1541,25 @@ window.addStudent = async () => {
   const room = document.getElementById('new-student-room').value.trim();
   if (!name || !roll || !batch || !room) { alert("নাম, রোল, ব্যাচ ও রুম নম্বর আবশ্যক।"); return; }
   try {
+    const idxBefore = students.findIndex(s => Number(s.roll) === roll);
+    const isNewStudent = idxBefore < 0;
     await setDoc(doc(db, "students", roll.toString()), {
       roll, name, mobile, gender, batch, hostel, room, createdAt: serverTimestamp()
     }, { merge: true });
+    // Reads-cost fix: keep settings/stats.studentCount in sync on every genuinely-new student so
+    // subscribers' equal-share divisor (loaded from this doc, not the full roster) stays correct
+    // without them ever having to read the "students" collection.
+    if (isNewStudent) {
+      await setDoc(doc(db, "settings", "stats"), { studentCount: increment(1) }, { merge: true });
+    }
+    // Reads-cost fix: patch the local cache directly instead of re-fetching the whole
+    // students collection — zero extra Firestore reads for a write we already know the result of.
+    const idx = idxBefore;
+    const patched = { id: roll.toString(), roll, name, mobile, gender, batch, hostel, room };
+    if (idx >= 0) students[idx] = { ...students[idx], ...patched };
+    else students.push(patched);
+    students.sort((a, b) => Number(a.roll) - Number(b.roll));
+    renderAll();
     ['new-student-name','new-student-roll','new-student-mobile','new-student-batch','new-student-room'].forEach(id => {
       document.getElementById(id).value = "";
     });
@@ -1444,7 +1570,14 @@ window.addStudent = async () => {
 
 window.deleteStudent = async (roll) => {
   if (!confirm(`আইডি ${roll} মুছে ফেলতে চান? এই শিক্ষার্থীর হিসাব-সংক্রান্ত রেকর্ডও প্রভাবিত হতে পারে।`)) return;
-  try { await deleteDoc(doc(db, "students", roll.toString())); }
+  try {
+    await deleteDoc(doc(db, "students", roll.toString()));
+    // Reads-cost fix: mirror the increment in addStudent — keep settings/stats.studentCount
+    // accurate on removal too, so subscribers' equal-share divisor never drifts.
+    await setDoc(doc(db, "settings", "stats"), { studentCount: increment(-1) }, { merge: true });
+    students = students.filter(s => Number(s.roll) !== Number(roll));
+    renderAll();
+  }
   catch (e) { alert("মুছে ফেলা যায়নি: " + (e && e.message ? e.message : e)); }
 };
 
@@ -1478,6 +1611,10 @@ window.deleteOrphanedRegistration = async (roll, name) => {
   if (!confirm(`আইডি ${roll}${name ? ' (' + name + ')' : ''} — এই আটকে যাওয়া রেজিস্ট্রেশনটি মুছে ফেলতে চান? এরপর এই আইডি দিয়ে আবার নতুন করে রেজিস্ট্রেশন করা যাবে।`)) return;
   try {
     await deleteDoc(doc(db, "students", roll.toString()));
+    // Reads-cost fix: mirror the increment in addStudent — an orphaned registration still
+    // occupied a "students" doc, so removing it must decrement settings/stats.studentCount too.
+    await setDoc(doc(db, "settings", "stats"), { studentCount: increment(-1) }, { merge: true });
+    students = students.filter(s => Number(s.roll) !== Number(roll));
     scanOrphanedRegistrations();
   } catch (e) {
     alert("মুছে ফেলা যায়নি: " + (e && e.message ? e.message : e));
@@ -1507,7 +1644,11 @@ function getEqualShareExpensesTotal() {
 }
 function getEqualShareForStudent(roll) {
   const total = getEqualShareExpensesTotal();
-  const n = eligibleStudentRolls().length || 1;
+  // Reads-cost fix: use eligibleStudentCount (kept correct for every role in loadStudents(),
+  // including subscribers who never load the full roster) instead of
+  // eligibleStudentRolls().length, which would silently collapse to 1 for a subscriber now that
+  // `students` only holds their own record.
+  const n = eligibleStudentCount || 1;
   return total / n;
 }
 function getIndividualExpenseTotal(roll) {
@@ -1878,12 +2019,22 @@ window.orderMeal = async (mealItemId, isAdminPersonal) => {
   } else {
     const alreadyOrdered = myOrdersForDate(null, true, win.targetDateKey).some(o => o.mealType === item.mealType);
     if (alreadyOrdered) { alert(`${formatDateWithWeekday(win.targetDateKey)}-এর জন্য ${MEAL_TYPE_LABEL[item.mealType]} ইতিমধ্যে অর্ডার করা হয়েছে।`); return; }
+    // Fix: previously an admin's personal order was saved with gender:'unspecified' and
+    // hostel/batch/room:'-'. The serving list and hostel-admin table filter by gender ===
+    // adminGender(role) and group rows by hostel/batch/room, so those orders were silently
+    // excluded everywhere except the admin's own "আমার অর্ডার" panel — the admin's meal was
+    // charged but no one serving food could see it. Now it's tagged with the admin's own
+    // hostel/gender so it appears (and can be checked off) in the normal serving list too.
+    gender = adminGender(currentUserRole);
+    hostel = HOSTEL_BY_GENDER[gender] || '-';
+    batch = 'স্টাফ';
+    room = 'এডমিন';
   }
 
   if (!confirm(`"${item.name}" (৳${(item.price||0).toFixed(2)}) — ${formatDateWithWeekday(win.targetDateKey)}-এর জন্য অর্ডার করবেন? ${isAdminPersonal ? '' : 'মূল্য আপনার হিসাব থেকে কাটা হবে।'}`)) return;
 
   try {
-    await addDoc(collection(db, "mealOrders"), {
+    const newOrderData = {
       roll: isAdminPersonal ? null : roll,
       studentName, batch, hostel, room, gender,
       mealItemId: item.id, mealItemName: item.name, mealType: item.mealType, price: item.price || 0,
@@ -1893,10 +2044,15 @@ window.orderMeal = async (mealItemId, isAdminPersonal) => {
       isAdminPersonal: !!isAdminPersonal,
       addedBy: currentTreasurerName,
       orderedByUid: user ? user.uid : null
-    });
+    };
+    const ref = await addDoc(collection(db, "mealOrders"), newOrderData);
     await addDoc(collection(db, "activity"), {
       type: 'meal', text: `${studentName} ${MEAL_TYPE_LABEL[item.mealType]} অর্ডার করেছেন (${formatDateLabel(win.targetDateKey)}) — ${item.name}`, createdAt: serverTimestamp()
     });
+    // Reads-cost fix: append to the local cache directly (we already know the full document we
+    // just wrote) instead of re-fetching the mealOrders collection.
+    mealOrdersData.unshift({ id: ref.id, ...newOrderData, orderedAt: new Date() });
+    renderAll();
   } catch (e) {
     alert("মিল অর্ডার করা যায়নি: " + (e && e.message ? e.message : e));
   }
@@ -1919,6 +2075,8 @@ window.cancelMealOrder = async (orderId) => {
     await addDoc(collection(db, "activity"), {
       type: 'meal', text: `${order.studentName} ${MEAL_TYPE_LABEL[order.mealType] || order.mealType} অর্ডার বাতিল করেছেন (${formatDateLabel(order.businessDate)}) — ${order.mealItemName}`, createdAt: serverTimestamp()
     });
+    mealOrdersData = mealOrdersData.filter(o => o.id !== orderId);
+    renderAll();
   } catch (e) {
     alert("অর্ডার বাতিল করা যায়নি: " + (e && e.message ? e.message : e));
   }
@@ -2025,8 +2183,12 @@ window.addHostelPayment = async (roll) => {
   const amount = Number(input.value);
   if (!amount || amount <= 0) { alert("সঠিক পরিমাণ দিন।"); return; }
   try {
-    await addDoc(collection(db, "payments"), { roll, amount, addedBy: currentTreasurerName, addedAt: serverTimestamp() });
+    const paymentData = { roll, amount, addedBy: currentTreasurerName, addedAt: serverTimestamp() };
+    const ref = await addDoc(collection(db, "payments"), paymentData);
     await addDoc(collection(db, "activity"), { type: 'payment', text: `${student.name} থেকে ৳${amount.toFixed(2)} জমা নেওয়া হয়েছে`, createdAt: serverTimestamp() });
+    if (!paymentsData[roll]) paymentsData[roll] = [];
+    paymentsData[roll].unshift({ id: ref.id, ...paymentData, addedAt: new Date() });
+    renderAll();
     input.value = "";
   } catch (e) { alert("জমা যোগ করা যায়নি: " + (e && e.message ? e.message : e)); }
 };
@@ -2068,7 +2230,11 @@ function filteredMealOrdersFor(dateElId, mealTypeElId, hostelElId, restrictGende
   const typeVal = typeEl ? typeEl.value : 'all';
   const hostelVal = hostelEl ? hostelEl.value : 'all';
 
-  let list = mealOrdersData.filter(o => !o.isAdminPersonal).map(enrichOrderWithStudentInfo);
+  // Fix: admin-personal orders now carry a real hostel/gender/batch/room (see orderMeal),
+  // so they're included here too — previously they were filtered out entirely, meaning an
+  // admin's own ordered meal never showed up in the serving list or PDF exports even though
+  // it had already been charged/recorded.
+  let list = mealOrdersData.map(enrichOrderWithStudentInfo);
   if (dateVal) list = list.filter(o => o.businessDate === dateVal);
   if (typeVal && typeVal !== 'all') list = list.filter(o => o.mealType === typeVal);
   if (hostelVal && hostelVal !== 'all') list = list.filter(o => o.hostel === hostelVal);
@@ -2085,7 +2251,7 @@ function mealOrdersForType(dateElId, hostelElId, restrictGender, mealType) {
   const dateVal = dateEl ? dateEl.value : '';
   const hostelVal = hostelEl ? hostelEl.value : 'all';
 
-  let list = mealOrdersData.filter(o => !o.isAdminPersonal && o.mealType === mealType).map(enrichOrderWithStudentInfo);
+  let list = mealOrdersData.filter(o => o.mealType === mealType).map(enrichOrderWithStudentInfo);
   if (dateVal) list = list.filter(o => o.businessDate === dateVal);
   if (hostelVal && hostelVal !== 'all') list = list.filter(o => o.hostel === hostelVal);
   if (restrictGender) list = list.filter(o => o.gender === restrictGender);
@@ -2141,7 +2307,7 @@ function renderMealOrdersTable(tbodyId, dateElId, mealTypeElId, hostelElId, rest
             <td onclick="event.stopPropagation()"><input type="checkbox" class="served-check" ${o.served ? 'checked' : ''} onclick="event.stopPropagation()" onchange="toggleMealServed('${o.id}', this.checked)"></td>
             ${isTreasurerView ? `<td>${hostel}</td>` : ''}
             <td>${batch}</td><td>${room}</td>
-            <td>${o.studentName} (${o.roll})</td>
+            <td>${o.studentName}${o.roll ? ' (' + o.roll + ')' : ' (এডমিন)'}</td>
             <td>${o.mealItemName} <span class="badge navy">${MEAL_TYPE_LABEL[o.mealType] || o.mealType}</span></td>
             <td class="num">৳${(o.price||0).toFixed(2)}</td>
           </tr>`);
@@ -2159,6 +2325,11 @@ window.toggleMealServed = async (orderId, checked) => {
     await updateDoc(doc(db, "mealOrders", orderId), {
       served: checked, servedAt: checked ? serverTimestamp() : null, servedBy: checked ? currentTreasurerName : null
     });
+    const o = mealOrdersData.find(x => x.id === orderId);
+    if (o) { o.served = checked; o.servedAt = checked ? new Date() : null; o.servedBy = checked ? currentTreasurerName : null; }
+    renderMealOrdersTable('tr-orders-body', 'tr-orders-date', 'tr-orders-mealtype', 'tr-orders-hostel', true, 'tr-orders-search', 'tr-orders-count');
+    renderMealOrdersTable('hostel-orders-body', 'hostel-orders-date', 'hostel-orders-mealtype', null, false, 'hostel-orders-search', 'hostel-orders-count');
+    renderTodayMealSummary();
   } catch (e) { alert("আপডেট করা যায়নি: " + (e && e.message ? e.message : e)); }
 };
 
@@ -2188,6 +2359,11 @@ window.quickServeByRoll = async (inputId, dateElId, mealTypeElId, hostelElId) =>
     await updateDoc(doc(db, "mealOrders", target.id), {
       served: true, servedAt: serverTimestamp(), servedBy: currentTreasurerName
     });
+    const o = mealOrdersData.find(x => x.id === target.id);
+    if (o) { o.served = true; o.servedAt = new Date(); o.servedBy = currentTreasurerName; }
+    renderMealOrdersTable('tr-orders-body', 'tr-orders-date', 'tr-orders-mealtype', 'tr-orders-hostel', true, 'tr-orders-search', 'tr-orders-count');
+    renderMealOrdersTable('hostel-orders-body', 'hostel-orders-date', 'hostel-orders-mealtype', null, false, 'hostel-orders-search', 'hostel-orders-count');
+    renderTodayMealSummary();
     input.style.background = '#E1F5EC';
     setTimeout(() => { input.style.background = ''; }, 400);
   } catch (e) {
@@ -2372,7 +2548,7 @@ async function buildMealOrdersPDF(list, titleText) {
         const body = [];
         let sectionTotal = 0, sectionCount = 0;
         batchOrders.forEach((o, idx) => {
-          body.push([idx + 1, o.roll, o.studentName, o.room || '-', o.mealItemName, `Tk ${(o.price||0).toFixed(2)}`, o.served ? 'YES' : '', '']);
+          body.push([idx + 1, o.roll || '-', o.studentName, o.room || '-', o.mealItemName, `Tk ${(o.price||0).toFixed(2)}`, o.served ? 'YES' : '', '']);
           sectionTotal += (o.price || 0);
           sectionCount++;
         });
@@ -2409,7 +2585,7 @@ function downloadCSV(list, filenamePrefix) {
     Object.keys(groups[hostel]).sort().forEach(batch => {
       Object.keys(groups[hostel][batch]).sort().forEach(room => {
         groups[hostel][batch][room].forEach(o => {
-          rows.push([hostel, batch, room, o.roll, o.studentName, o.mealType, o.mealItemName, (o.price||0).toFixed(2), o.served ? 'Yes' : 'No']);
+          rows.push([hostel, batch, room, o.roll || '-', o.studentName, o.mealType, o.mealItemName, (o.price||0).toFixed(2), o.served ? 'Yes' : 'No']);
         });
       });
     });
@@ -2484,7 +2660,10 @@ window.addMealItem = async () => {
   const hostel = document.getElementById('new-meal-hostel').value;
   if (!name || !price || price <= 0) { alert("মিলের নাম ও সঠিক মূল্য দিন।"); return; }
   try {
-    await addDoc(collection(db, "mealItems"), { name, mealType, weekday, price, note, hostel, active: true, addedBy: currentTreasurerName, createdAt: serverTimestamp() });
+    const itemData = { name, mealType, weekday, price, note, hostel, active: true, addedBy: currentTreasurerName, createdAt: serverTimestamp() };
+    const ref = await addDoc(collection(db, "mealItems"), itemData);
+    mealItemsData.push({ id: ref.id, ...itemData });
+    renderAll();
     document.getElementById('new-meal-name').value = "";
     document.getElementById('new-meal-price').value = "";
     document.getElementById('new-meal-note').value = "";
@@ -2492,13 +2671,21 @@ window.addMealItem = async () => {
 };
 
 window.toggleMealItemActive = async (id, checked) => {
-  try { await updateDoc(doc(db, "mealItems", id), { active: checked }); }
+  try {
+    await updateDoc(doc(db, "mealItems", id), { active: checked });
+    const m = mealItemsData.find(x => x.id === id);
+    if (m) m.active = checked;
+  }
   catch (e) { alert("আপডেট করা যায়নি: " + (e && e.message ? e.message : e)); }
 };
 
 window.deleteMealItem = async (id) => {
   if (!confirm("এই মিল আইটেমটি মুছে ফেলতে চান?")) return;
-  try { await deleteDoc(doc(db, "mealItems", id)); }
+  try {
+    await deleteDoc(doc(db, "mealItems", id));
+    mealItemsData = mealItemsData.filter(m => m.id !== id);
+    renderAll();
+  }
   catch (e) { alert("মুছে ফেলা যায়নি: " + (e && e.message ? e.message : e)); }
 };
 
@@ -2547,6 +2734,8 @@ window.saveOrderTimingSettings = async () => {
       // clear out the old fields so they don't confuse future reads
       orderCloseTime: deleteField(), breakfastCutoff: deleteField(), lunchCutoff: deleteField(), dinnerCutoff: deleteField()
     }, { merge: true });
+    orderConfig = { orderOpenTime, closeTimes: { breakfast: closeBreakfast, lunch: closeLunch, dinner: closeDinner }, dueLimit, monthlyMinSpend };
+    renderAll();
     alert("সেটিংস সংরক্ষণ করা হয়েছে।");
   } catch (e) { alert("সংরক্ষণ করা যায়নি: " + (e && e.message ? e.message : e)); }
 };
@@ -2563,6 +2752,7 @@ window.saveDonation = async () => {
     document.getElementById('donation-name').value = "";
     document.getElementById('donation-amount').value = "";
     document.getElementById('donation-note').value = "";
+    loadDonations(); // refresh the list to reflect what was just added (donations no longer auto-live)
   } catch (e) { alert("সংরক্ষণ করা যায়নি: " + (e && e.message ? e.message : e)); }
 };
 
@@ -2585,17 +2775,21 @@ window.saveExpense = async () => {
   const chargeType = document.getElementById('expense-charge-type').value;
   if (!description || !amount || amount <= 0) { alert("বিবরণ ও সঠিক পরিমাণ দিন।"); return; }
   try {
+    let expenseData;
     if (chargeType === 'individual') {
       const roll = Number(document.getElementById('expense-target-roll').value);
       const student = students.find(s => s.roll === roll);
-      await addDoc(collection(db, "expenses"), {
+      expenseData = {
         description, amount, chargeType: 'individual', targetRoll: roll, targetName: student ? student.name : ('Roll ' + roll),
         addedBy: currentTreasurerName, addedAt: serverTimestamp()
-      });
+      };
     } else {
-      await addDoc(collection(db, "expenses"), { description, amount, chargeType: 'all', addedBy: currentTreasurerName, addedAt: serverTimestamp() });
+      expenseData = { description, amount, chargeType: 'all', addedBy: currentTreasurerName, addedAt: serverTimestamp() };
     }
+    const ref = await addDoc(collection(db, "expenses"), expenseData);
     await addDoc(collection(db, "activity"), { type: 'expense', text: `খরচ যোগ হয়েছে: ${description} (৳${amount.toFixed(2)})`, createdAt: serverTimestamp() });
+    expensesData.unshift({ id: ref.id, ...expenseData, addedAt: new Date() });
+    renderAll();
     document.getElementById('expense-desc').value = "";
     document.getElementById('expense-amount').value = "";
   } catch (e) { alert("সংরক্ষণ করা যায়নি: " + (e && e.message ? e.message : e)); }
@@ -2634,10 +2828,12 @@ window.addUserAccount = async () => {
   const secondaryAuth = getAuth(secondaryApp);
   try {
     const cred = await createUserWithEmailAndPassword(secondaryAuth, email, password);
-    await setDoc(doc(db, "users", cred.user.uid), {
-      role, roll: role === 'subscriber' ? roll : null, name, email, createdAt: serverTimestamp(), addedBy: currentTreasurerName
-    });
+    const userData = { role, roll: role === 'subscriber' ? roll : null, name, email, createdAt: serverTimestamp(), addedBy: currentTreasurerName };
+    await setDoc(doc(db, "users", cred.user.uid), userData);
     await signOut(secondaryAuth);
+    usersData.push({ id: cred.user.uid, ...userData });
+    renderUsersList();
+    renderNewUserRollOptions();
     document.getElementById('new-user-name').value = "";
     document.getElementById('new-user-email').value = "";
     document.getElementById('new-user-password').value = "";
@@ -2660,7 +2856,12 @@ function renderUsersList() {
 
 window.revokeUserAccess = async (uid, label) => {
   if (!confirm(`${label} এর অ্যাক্সেস বাতিল করতে চান?`)) return;
-  try { await deleteDoc(doc(db, "users", uid)); }
+  try {
+    await deleteDoc(doc(db, "users", uid));
+    usersData = usersData.filter(u => u.id !== uid);
+    renderUsersList();
+    renderNewUserRollOptions();
+  }
   catch (e) { alert("বাতিল করা যায়নি: " + (e && e.message ? e.message : e)); }
 };
 
@@ -2686,7 +2887,10 @@ window.openVoucherModal = () => {
 };
 
 // ============ FULL PDF REPORT ============
-window.downloadFullReport = () => {
+window.downloadFullReport = async () => {
+  // Donations are loaded on-demand now (not a live listener) — make sure the report has the
+  // latest figures rather than whatever was last manually loaded (or nothing, if never loaded).
+  await loadDonations();
   const { jsPDF } = window.jspdf;
   const docPdf = new jsPDF();
   const totalCollection = students.reduce((a, s) => a + totalDepositsFor(s.roll), 0);
@@ -2780,7 +2984,7 @@ document.addEventListener('DOMContentLoaded', () => {
   fillOrderConfigForm();
   // Keep the order-window banner (open/closed, target date) accurate without needing a manual
   // page refresh — re-render once a minute so it flips right at the configured open/close time.
-  setInterval(() => { if (listenersStarted) renderAll(); }, 60000);
+  setInterval(() => { if (dataLoaded) renderAll(); }, 60000);
 });
 
 // ============ PWA: register service worker for offline app-shell caching ============
