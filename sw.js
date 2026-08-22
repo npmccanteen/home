@@ -4,7 +4,7 @@
 // html2canvas, autoTable) is left to the network untouched, since caching those
 // could serve stale data or break Firestore's realtime connections.
 
-const CACHE_NAME = "npmc-canteen-v1";
+const CACHE_NAME = "npmc-canteen-v2";
 const APP_SHELL = [
   "./",
   "./index.html",
@@ -30,6 +30,15 @@ self.addEventListener("activate", (event) => {
   );
 });
 
+// Reads-cost fix: index.html/navigations were previously served cache-first ("cached || network"),
+// so every visit showed the version from one load ago — deploying a Firestore-read fix didn't take
+// effect for a user until their *second* load after the deploy, which is exactly the kind of lag
+// that let old, unoptimized JS keep running (and racking up reads) well after a fix went live.
+// The HTML/JS shell now goes network-first (always fetch the latest when online; fall back to
+// cache only when offline), so a deploy takes effect on the very next load. Static assets that
+// rarely change (icons, manifest) stay cache-first for fast offline-friendly loads.
+const NETWORK_FIRST = new Set(["./", "./index.html"]);
+
 self.addEventListener("fetch", (event) => {
   const req = event.request;
   const url = new URL(req.url);
@@ -38,6 +47,25 @@ self.addEventListener("fetch", (event) => {
   // calls go straight to the network so live data and auth stay correct
   if (req.method !== "GET" || url.origin !== self.location.origin) return;
 
+  const path = "." + url.pathname.replace(/\/index\.html$/, "/").replace(new URL("./", self.location).pathname, "/");
+  const isAppShellDoc = req.mode === "navigate" || NETWORK_FIRST.has(path) || url.pathname.endsWith("/index.html");
+
+  if (isAppShellDoc) {
+    event.respondWith(
+      fetch(req)
+        .then((res) => {
+          if (res && res.ok) {
+            const clone = res.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(req, clone));
+          }
+          return res;
+        })
+        .catch(() => caches.match(req)) // offline: fall back to whatever was last cached
+    );
+    return;
+  }
+
+  // static assets (icons, manifest): cache-first, network as backup/refresh
   event.respondWith(
     caches.match(req).then((cached) => {
       const network = fetch(req)
