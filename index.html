@@ -1554,10 +1554,13 @@ window.addStudent = async () => {
     }
     // Reads-cost fix: patch the local cache directly instead of re-fetching the whole
     // students collection — zero extra Firestore reads for a write we already know the result of.
+    // Keep eligibleStudentCount (the equal-share divisor) in lockstep with this local patch too,
+    // so a treasurer adding/removing several students in one session sees correct math without
+    // needing a page reload between each one.
     const idx = idxBefore;
     const patched = { id: roll.toString(), roll, name, mobile, gender, batch, hostel, room };
     if (idx >= 0) students[idx] = { ...students[idx], ...patched };
-    else students.push(patched);
+    else { students.push(patched); eligibleStudentCount++; }
     students.sort((a, b) => Number(a.roll) - Number(b.roll));
     renderAll();
     ['new-student-name','new-student-roll','new-student-mobile','new-student-batch','new-student-room'].forEach(id => {
@@ -1573,9 +1576,11 @@ window.deleteStudent = async (roll) => {
   try {
     await deleteDoc(doc(db, "students", roll.toString()));
     // Reads-cost fix: mirror the increment in addStudent — keep settings/stats.studentCount
-    // accurate on removal too, so subscribers' equal-share divisor never drifts.
+    // accurate on removal too, so subscribers' equal-share divisor never drifts. Also keep the
+    // in-memory eligibleStudentCount in lockstep locally, the same reason as in addStudent.
     await setDoc(doc(db, "settings", "stats"), { studentCount: increment(-1) }, { merge: true });
     students = students.filter(s => Number(s.roll) !== Number(roll));
+    eligibleStudentCount = Math.max(0, eligibleStudentCount - 1);
     renderAll();
   }
   catch (e) { alert("মুছে ফেলা যায়নি: " + (e && e.message ? e.message : e)); }
@@ -1613,8 +1618,10 @@ window.deleteOrphanedRegistration = async (roll, name) => {
     await deleteDoc(doc(db, "students", roll.toString()));
     // Reads-cost fix: mirror the increment in addStudent — an orphaned registration still
     // occupied a "students" doc, so removing it must decrement settings/stats.studentCount too.
+    // Keep the in-memory eligibleStudentCount in lockstep locally too.
     await setDoc(doc(db, "settings", "stats"), { studentCount: increment(-1) }, { merge: true });
     students = students.filter(s => Number(s.roll) !== Number(roll));
+    eligibleStudentCount = Math.max(0, eligibleStudentCount - 1);
     scanOrphanedRegistrations();
   } catch (e) {
     alert("মুছে ফেলা যায়নি: " + (e && e.message ? e.message : e));
@@ -2988,7 +2995,21 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 
 // ============ PWA: register service worker for offline app-shell caching ============
+// Reads-cost fix: previously, once a new service worker took control (skipWaiting +
+// clients.claim on the sw.js side), an already-open tab/app kept running the OLD page's JS
+// until the user manually closed and reopened it — which is why some users kept running the
+// unoptimized (heavy-read) code well after a deploy, and why "everyone uninstall and reinstall"
+// felt like the only lever. This listens for that hand-off and reloads automatically, once, so
+// the switch happens on its own during normal use — no manual reinstall needed. Guarded so it
+// only fires on a genuine controller hand-off, never on the very first install (which has no
+// previous controller to replace).
 if ('serviceWorker' in navigator) {
+  let refreshedOnce = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (refreshedOnce) return;
+    refreshedOnce = true;
+    window.location.reload();
+  });
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('sw.js').catch((e) => console.error('SW registration failed:', e));
   });
