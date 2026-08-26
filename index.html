@@ -880,7 +880,7 @@ import {
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 import {
   initializeFirestore, persistentLocalCache, persistentMultipleTabManager,
-  doc, setDoc, deleteDoc, updateDoc, collection, addDoc,
+  doc, setDoc, deleteDoc, updateDoc, collection, addDoc, runTransaction,
   query, orderBy, limit, serverTimestamp, where, getDocs, getDoc, deleteField, increment
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 
@@ -2075,28 +2075,58 @@ window.orderMeal = async (mealItemId, isAdminPersonal) => {
 
   if (!confirm(`"${item.name}" (৳${(item.price||0).toFixed(2)}) — ${formatDateWithWeekday(win.targetDateKey)}-এর জন্য অর্ডার করবেন? ${isAdminPersonal ? '' : 'মূল্য আপনার হিসাব থেকে কাটা হবে।'}`)) return;
 
+  // Race-condition fix: two rapid taps (double-tap, two tabs/devices on the same account, a
+  // slow network reply that made the person tap again) used to both pass the local
+  // "already ordered?" check above — which only looks at mealOrdersData, a snapshot that
+  // hasn't heard about the other in-flight write yet — and both land as separate addDoc()
+  // documents, charging the student twice for one meal. Fixing this client-side is not
+  // reliable, since two different browser tabs each check their own local snapshot. Instead
+  // we give every (person, date, meal type) combination one fixed, predictable document ID
+  // and create it inside a transaction that first reads that exact document: if it's already
+  // there, the transaction aborts instead of writing a second one. Firestore serializes
+  // transactions that touch the same document, so even truly simultaneous submissions from
+  // two devices are resolved one-at-a-time — only the first can ever succeed.
+  const orderKey = isAdminPersonal
+    ? `adm_${user ? user.uid : 'unknown'}_${win.targetDateKey}_${item.mealType}`
+    : `stu_${roll}_${win.targetDateKey}_${item.mealType}`;
+  const orderRef = doc(db, "mealOrders", orderKey);
+
+  const newOrderData = {
+    roll: isAdminPersonal ? null : roll,
+    studentName, batch, hostel, room, gender,
+    mealItemId: item.id, mealItemName: item.name, mealType: item.mealType, price: item.price || 0,
+    businessDate: win.targetDateKey,
+    orderedAt: serverTimestamp(),
+    served: false, servedAt: null, servedBy: null,
+    isAdminPersonal: !!isAdminPersonal,
+    addedBy: currentTreasurerName,
+    orderedByUid: user ? user.uid : null
+  };
+
   try {
-    const newOrderData = {
-      roll: isAdminPersonal ? null : roll,
-      studentName, batch, hostel, room, gender,
-      mealItemId: item.id, mealItemName: item.name, mealType: item.mealType, price: item.price || 0,
-      businessDate: win.targetDateKey,
-      orderedAt: serverTimestamp(),
-      served: false, servedAt: null, servedBy: null,
-      isAdminPersonal: !!isAdminPersonal,
-      addedBy: currentTreasurerName,
-      orderedByUid: user ? user.uid : null
-    };
-    const ref = await addDoc(collection(db, "mealOrders"), newOrderData);
+    await runTransaction(db, async (tx) => {
+      const existing = await tx.get(orderRef);
+      if (existing.exists()) {
+        // Someone (or another tab/device of the same person) already created this exact
+        // order a moment ago — stop here instead of overwriting or duplicating it.
+        throw new Error("DUPLICATE_ORDER");
+      }
+      tx.set(orderRef, newOrderData);
+    });
     await addDoc(collection(db, "activity"), {
       type: 'meal', text: `${studentName} ${MEAL_TYPE_LABEL[item.mealType]} অর্ডার করেছেন (${formatDateLabel(win.targetDateKey)}) — ${item.name}`, createdAt: serverTimestamp()
     });
     // Reads-cost fix: append to the local cache directly (we already know the full document we
     // just wrote) instead of re-fetching the mealOrders collection.
-    mealOrdersData.unshift({ id: ref.id, ...newOrderData, orderedAt: new Date() });
+    mealOrdersData.unshift({ id: orderKey, ...newOrderData, orderedAt: new Date() });
     renderAll();
   } catch (e) {
-    alert("মিল অর্ডার করা যায়নি: " + (e && e.message ? e.message : e));
+    if (e && e.message === "DUPLICATE_ORDER") {
+      alert(`${formatDateWithWeekday(win.targetDateKey)}-এর জন্য ${MEAL_TYPE_LABEL[item.mealType]} ইতিমধ্যে অর্ডার করা হয়েছে।`);
+      renderAll(); // refresh the UI so the card now shows the already-existing order
+    } else {
+      alert("মিল অর্ডার করা যায়নি: " + (e && e.message ? e.message : e));
+    }
   }
 };
 
