@@ -919,6 +919,11 @@ let collectionsData = {};   // legacy starting balances: { roll: amount }
 let paymentsData = {};      // { roll: [{id, amount, addedBy, addedAt}] }
 let donationsData = [];
 let expensesData = [];
+// Reads-cost fix: a subscriber's balance needs the CUMULATIVE equal-share expense total since
+// account creation (not just what's in their trimmed expensesData below), so it's kept in this
+// denormalized running total instead — see loadExpenses(). Full-roster roles ignore this and sum
+// their already-loaded expensesData directly, same pattern as eligibleStudentCount.
+let subscriberEqualShareTotal = 0;
 let activityData = [];
 let usersData = [];
 let mealItemsData = [];     // [{id, name, mealType, price, note, active}]
@@ -1370,6 +1375,10 @@ async function loadStudents() {
     ]);
     students = ownSnap.exists() ? [{ id: ownSnap.id, ...ownSnap.data() }] : [];
     eligibleStudentCount = statsSnap.exists() ? (statsSnap.data().studentCount || 0) : students.length;
+    // Reads-cost fix: piggyback the equal-share running total on this same settings/stats
+    // read (zero extra reads) instead of a subscriber ever reading the "expenses" collection —
+    // see loadExpenses() and saveExpense() for how this stays in sync.
+    subscriberEqualShareTotal = statsSnap.exists() ? (statsSnap.data().equalShareExpenseTotal || 0) : 0;
   } else {
     students = [];
     eligibleStudentCount = 0;
@@ -1442,9 +1451,26 @@ window.loadActivity = async () => {
   renderActivity();
 };
 
+// Reads-cost fix: a subscriber's own individual expenses are fetched with a targeted query
+// (where targetRoll == their roll) instead of reading the whole "expenses" collection — the
+// equal-share TOTAL they need comes from subscriberEqualShareTotal (see loadStudents), not from
+// this list. Treasurer/teacher/hostel-admins still need every expense (tables, breakdowns, PDFs,
+// the itemized equal-share list), so only they fetch the full collection — and since they're
+// reading it anyway, this also self-heals settings/stats.equalShareExpenseTotal (fire-and-forget,
+// no extra read) so it never permanently drifts even if an increment in saveExpense is missed.
 async function loadExpenses() {
-  const snap = await getDocs(query(collection(db, "expenses"), orderBy("addedAt", "desc")));
-  expensesData = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  const needsFullExpenses = ['treasurer', 'teacher', 'girls_admin', 'boys_admin'].includes(currentUserRole);
+  if (needsFullExpenses) {
+    const snap = await getDocs(query(collection(db, "expenses"), orderBy("addedAt", "desc")));
+    expensesData = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    const trueTotal = expensesData.filter(e => e.chargeType !== 'individual').reduce((a, e) => a + (e.amount || 0), 0);
+    setDoc(doc(db, "settings", "stats"), { equalShareExpenseTotal: trueTotal }, { merge: true }).catch(() => {});
+  } else if (currentUserRole === 'subscriber' && currentSubscriberRoll) {
+    const snap = await getDocs(query(collection(db, "expenses"), where("targetRoll", "==", currentSubscriberRoll)));
+    expensesData = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  } else {
+    expensesData = [];
+  }
 }
 
 async function loadMealItems() {
@@ -1650,7 +1676,12 @@ function getEqualShareExpensesTotal() {
   return expensesData.filter(e => e.chargeType !== 'individual').reduce((a, e) => a + (e.amount || 0), 0);
 }
 function getEqualShareForStudent(roll) {
-  const total = getEqualShareExpensesTotal();
+  // Reads-cost fix: full-roster roles sum their already-loaded expensesData directly (unchanged).
+  // A subscriber never loads the "expenses" collection, so their equal-share total comes from
+  // subscriberEqualShareTotal — the denormalized running total piggybacked on the settings/stats
+  // read in loadStudents() (see saveExpense() for how it's kept in sync on write).
+  const needsFullExpenses = ['treasurer', 'teacher', 'girls_admin', 'boys_admin'].includes(currentUserRole);
+  const total = needsFullExpenses ? getEqualShareExpensesTotal() : subscriberEqualShareTotal;
   // Reads-cost fix: use eligibleStudentCount (kept correct for every role in loadStudents(),
   // including subscribers who never load the full roster) instead of
   // eligibleStudentRolls().length, which would silently collapse to 1 for a subscriber now that
@@ -1903,10 +1934,14 @@ function renderSubscriberPanel() {
   const expBody = document.getElementById('sub-expense-breakdown');
   if (expBody) {
     const rows = [];
-    expensesData.filter(e => e.chargeType !== 'individual').forEach(e => {
-      const date = e.addedAt && e.addedAt.toDate ? e.addedAt.toDate().toLocaleDateString() : '-';
-      rows.push({ date, label: `${e.description} (সমান ভাগ)`, amount: getEqualShareForStudent(roll) / Math.max(1, expensesData.filter(x=>x.chargeType!=='individual').length) });
-    });
+    // Reads-cost fix: a subscriber no longer loads the full "expenses" collection, so the
+    // per-item shared-expense list (what used to be one row per equal-share expense) can't be
+    // shown here anymore — only the combined total is available. Shown as a single summary row
+    // instead of itemized rows.
+    const equalShare = getEqualShareForStudent(roll);
+    if (equalShare > 0) {
+      rows.push({ date: '-', label: 'সমান ভাগে মোট খরচ', amount: equalShare });
+    }
     expensesData.filter(e => e.chargeType === 'individual' && e.targetRoll === roll).forEach(e => {
       const date = e.addedAt && e.addedAt.toDate ? e.addedAt.toDate().toLocaleDateString() : '-';
       rows.push({ date, label: e.description, amount: e.amount || 0 });
@@ -2794,6 +2829,12 @@ window.saveExpense = async () => {
       expenseData = { description, amount, chargeType: 'all', addedBy: currentTreasurerName, addedAt: serverTimestamp() };
     }
     const ref = await addDoc(collection(db, "expenses"), expenseData);
+    // Reads-cost fix: mirror this write into settings/stats.equalShareExpenseTotal whenever a
+    // shared (non-individual) expense is added — this is the running total a subscriber's
+    // getEqualShareForStudent() reads instead of the full "expenses" collection.
+    if (chargeType !== 'individual') {
+      setDoc(doc(db, "settings", "stats"), { equalShareExpenseTotal: increment(amount) }, { merge: true }).catch(() => {});
+    }
     await addDoc(collection(db, "activity"), { type: 'expense', text: `খরচ যোগ হয়েছে: ${description} (৳${amount.toFixed(2)})`, createdAt: serverTimestamp() });
     expensesData.unshift({ id: ref.id, ...expenseData, addedAt: new Date() });
     renderAll();
