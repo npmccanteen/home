@@ -913,7 +913,7 @@ const db = initializeFirestore(app, {
 // the local cache doesn't have this query yet, it goes to the server as normal and stamps a fresh
 // sync time. The "রিফ্রেশ ডেটা" button (see refreshAllData) clears these stamps first, so a real
 // sync is always one tap away when someone needs the latest numbers immediately.
-const CACHE_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
+const CACHE_TTL_MS = 8 * 60 * 60 * 1000; // 8 hours
 async function getDocsSmart(q, cacheKey) {
   const stampKey = 'lastSync_' + cacheKey;
   const lastSync = Number(localStorage.getItem(stampKey) || 0);
@@ -1563,7 +1563,7 @@ function setRefreshButtonState(loading) {
 // Manual re-sync — the only way (besides re-login) that the cached local data is re-fetched
 // from Firestore, so reads only happen when the user explicitly asks for the latest state.
 // Also clears every getDocsSmart() "last synced" stamp first, so this button always forces a
-// genuine fresh server read (bypassing the 2-hour cache window) instead of possibly serving
+// genuine fresh server read (bypassing the cache window) instead of possibly serving
 // stale data straight back from the local cache.
 window.refreshAllData = async () => {
   Object.keys(localStorage)
