@@ -881,7 +881,8 @@ import {
 import {
   initializeFirestore, persistentLocalCache, persistentMultipleTabManager,
   doc, setDoc, deleteDoc, updateDoc, collection, addDoc, runTransaction,
-  query, orderBy, limit, serverTimestamp, where, getDocs, getDoc, deleteField, increment
+  query, orderBy, limit, serverTimestamp, where, getDocs, getDoc, getDocsFromCache, getDocsFromServer,
+  deleteField, increment
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 
 // ============ Firebase Config — replace with your own project's config ============
@@ -901,6 +902,34 @@ const auth = getAuth(app);
 const db = initializeFirestore(app, {
   localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() })
 });
+
+// Reads-cost fix (No Blaze plan — must stay inside the Spark free daily quota): the
+// persistentLocalCache above stores every document we've ever fetched in IndexedDB, but a plain
+// getDocs() call still tries the network FIRST every time and only falls back to that local cache
+// when the device is offline — so even reopening the app a minute after the last load bills a
+// brand-new full server read. This wrapper keeps a per-query "last synced" timestamp in
+// localStorage: if we synced recently (within CACHE_TTL_MS), it reads straight from the local
+// IndexedDB cache instead (zero billed reads, same data as last sync). Once the TTL expires, or if
+// the local cache doesn't have this query yet, it goes to the server as normal and stamps a fresh
+// sync time. The "রিফ্রেশ ডেটা" button (see refreshAllData) clears these stamps first, so a real
+// sync is always one tap away when someone needs the latest numbers immediately.
+const CACHE_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
+async function getDocsSmart(q, cacheKey) {
+  const stampKey = 'lastSync_' + cacheKey;
+  const lastSync = Number(localStorage.getItem(stampKey) || 0);
+  const isFresh = lastSync > 0 && (Date.now() - lastSync) < CACHE_TTL_MS;
+  if (isFresh) {
+    try {
+      return await getDocsFromCache(q);
+    } catch (e) {
+      // Local cache doesn't have this query yet (e.g. first load on a new device) — fall through
+      // to a real server read below.
+    }
+  }
+  const snap = await getDocsFromServer(q);
+  localStorage.setItem(stampKey, String(Date.now()));
+  return snap;
+}
 
 const HOSTELS = ["করতোয়া ছাত্রাবাস", "তিস্তা ছাত্রীনিবাস"];
 const MEAL_TYPE_LABEL = { breakfast: "Breakfast (সকালের নাস্তা)", lunch: "Lunch (দুপুরের খাবার)", dinner: "Dinner (রাতের খাবার)" };
@@ -1360,7 +1389,7 @@ async function loadOrderConfig() {
 async function loadStudents() {
   const needsFullStudents = ['treasurer', 'teacher', 'girls_admin', 'boys_admin'].includes(currentUserRole);
   if (needsFullStudents) {
-    const snap = await getDocs(query(collection(db, "students"), orderBy("roll")));
+    const snap = await getDocsSmart(query(collection(db, "students"), orderBy("roll")), "students_full");
     students = snap.docs.map(d => ({ id: d.id, ...d.data() }));
     eligibleStudentCount = students.length;
     // Reads-cost fix: self-heal settings/stats.studentCount whenever a full-roster role loads
@@ -1387,7 +1416,7 @@ async function loadStudents() {
 
 async function loadUsers() {
   if (currentUserRole !== 'treasurer') return;
-  const snap = await getDocs(collection(db, "users"));
+  const snap = await getDocsSmart(collection(db, "users"), "users_full");
   usersData = snap.docs.map(d => ({ id: d.id, ...d.data() }));
 }
 
@@ -1400,7 +1429,7 @@ async function loadCollectionsData() {
   collectionsData = {};
   const needsFullCollections = ['treasurer', 'teacher', 'girls_admin', 'boys_admin'].includes(currentUserRole);
   if (needsFullCollections) {
-    const snap = await getDocs(collection(db, "collections"));
+    const snap = await getDocsSmart(collection(db, "collections"), "collections_full");
     snap.forEach(d => { collectionsData[d.id] = (d.data().amount) || 0; });
   } else if (currentUserRole === 'subscriber' && currentSubscriberRoll) {
     const snap = await getDoc(doc(db, "collections", String(currentSubscriberRoll)));
@@ -1417,7 +1446,7 @@ async function loadPayments() {
   paymentsData = {};
   const needsFullPayments = ['treasurer', 'teacher', 'girls_admin', 'boys_admin'].includes(currentUserRole);
   if (needsFullPayments) {
-    const snap = await getDocs(query(collection(db, "payments"), orderBy("addedAt", "desc")));
+    const snap = await getDocsSmart(query(collection(db, "payments"), orderBy("addedAt", "desc")), "payments_full");
     snap.forEach(d => {
       const p = d.data();
       const roll = p.roll;
@@ -1425,7 +1454,7 @@ async function loadPayments() {
       paymentsData[roll].push({ id: d.id, ...p });
     });
   } else if (currentUserRole === 'subscriber' && currentSubscriberRoll) {
-    const snap = await getDocs(query(collection(db, "payments"), where("roll", "==", currentSubscriberRoll)));
+    const snap = await getDocsSmart(query(collection(db, "payments"), where("roll", "==", currentSubscriberRoll)), "payments_" + currentSubscriberRoll);
     const arr = [];
     snap.forEach(d => arr.push({ id: d.id, ...d.data() }));
     paymentsData[currentSubscriberRoll] = arr;
@@ -1461,12 +1490,12 @@ window.loadActivity = async () => {
 async function loadExpenses() {
   const needsFullExpenses = ['treasurer', 'teacher', 'girls_admin', 'boys_admin'].includes(currentUserRole);
   if (needsFullExpenses) {
-    const snap = await getDocs(query(collection(db, "expenses"), orderBy("addedAt", "desc")));
+    const snap = await getDocsSmart(query(collection(db, "expenses"), orderBy("addedAt", "desc")), "expenses_full");
     expensesData = snap.docs.map(d => ({ id: d.id, ...d.data() }));
     const trueTotal = expensesData.filter(e => e.chargeType !== 'individual').reduce((a, e) => a + (e.amount || 0), 0);
     setDoc(doc(db, "settings", "stats"), { equalShareExpenseTotal: trueTotal }, { merge: true }).catch(() => {});
   } else if (currentUserRole === 'subscriber' && currentSubscriberRoll) {
-    const snap = await getDocs(query(collection(db, "expenses"), where("targetRoll", "==", currentSubscriberRoll)));
+    const snap = await getDocsSmart(query(collection(db, "expenses"), where("targetRoll", "==", currentSubscriberRoll)), "expenses_" + currentSubscriberRoll);
     expensesData = snap.docs.map(d => ({ id: d.id, ...d.data() }));
   } else {
     expensesData = [];
@@ -1474,7 +1503,7 @@ async function loadExpenses() {
 }
 
 async function loadMealItems() {
-  const snap = await getDocs(collection(db, "mealItems"));
+  const snap = await getDocsSmart(collection(db, "mealItems"), "mealItems_full");
   mealItemsData = snap.docs.map(d => ({ id: d.id, ...d.data() }));
 }
 
@@ -1485,10 +1514,10 @@ async function loadMealItems() {
 async function loadMealOrders() {
   const needsFullMealOrders = ['treasurer', 'teacher', 'girls_admin', 'boys_admin'].includes(currentUserRole);
   if (needsFullMealOrders) {
-    const snap = await getDocs(query(collection(db, "mealOrders"), orderBy("orderedAt", "desc")));
+    const snap = await getDocsSmart(query(collection(db, "mealOrders"), orderBy("orderedAt", "desc")), "mealOrders_full");
     mealOrdersData = snap.docs.map(d => ({ id: d.id, ...d.data() }));
   } else if (currentUserRole === 'subscriber' && currentSubscriberRoll) {
-    const snap = await getDocs(query(collection(db, "mealOrders"), where("roll", "==", currentSubscriberRoll)));
+    const snap = await getDocsSmart(query(collection(db, "mealOrders"), where("roll", "==", currentSubscriberRoll)), "mealOrders_" + currentSubscriberRoll);
     mealOrdersData = snap.docs.map(d => ({ id: d.id, ...d.data() }));
   } else {
     mealOrdersData = [];
@@ -1533,7 +1562,13 @@ function setRefreshButtonState(loading) {
 
 // Manual re-sync — the only way (besides re-login) that the cached local data is re-fetched
 // from Firestore, so reads only happen when the user explicitly asks for the latest state.
+// Also clears every getDocsSmart() "last synced" stamp first, so this button always forces a
+// genuine fresh server read (bypassing the 2-hour cache window) instead of possibly serving
+// stale data straight back from the local cache.
 window.refreshAllData = async () => {
+  Object.keys(localStorage)
+    .filter(k => k.startsWith('lastSync_'))
+    .forEach(k => localStorage.removeItem(k));
   await loadAllData();
 };
 
